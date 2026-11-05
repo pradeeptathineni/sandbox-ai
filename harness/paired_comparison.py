@@ -305,6 +305,46 @@ def publication_preflight(packet):
             'qualification': 'Metadata and declared scope only; no authentication, usefulness, causality or adoption established.'}
 
 
+def audit_sources(packet, store, *, receipt_root=None):
+    """Reconstruct a packet from its original store, optionally rehashing receipts.
+
+    This read-only audit detects missing or changed sources and inventory drift.
+    The caller supplies the store and receipt root; neither authenticates origin.
+    """
+    value = validate_packet(packet)
+    selection = [{'pair_id': row['pair_id'],
+                  'baseline_attempt_id': row['baseline']['record']['attempt_id'],
+                  'candidate_attempt_id': row['candidate']['record']['attempt_id']}
+                 for row in value['selected_pairs']]
+    rebuilt = create_packet(store, value['plan']['sha256'], selection, value['review'])
+    _require(rebuilt == value, 'packet does not match the current source inventory; preserve the original packet')
+
+    # Include unselected attempts so failed or interrupted source evidence is checked too
+    records = [row[side]['record'] for row in value['selected_pairs']
+               for side in ('baseline', 'candidate')]
+    records.extend(trials.load_record(store, 'attempts', row['sha256'])
+                   for row in value['unpaired_attempts'])
+    checked = 0
+    if receipt_root is not None:
+        root = Path(receipt_root).resolve()
+        for record in records:
+            for receipt in record['receipts']:
+                path = (root / receipt['reference']).resolve()
+                _require(path.is_relative_to(root), 'receipt reference escapes the supplied receipt root')
+                _require(path.is_file(), f'receipt missing: {receipt["reference"]}')
+                _require(trials.sha256_file(path) == receipt['sha256'],
+                         f'receipt changed: {receipt["reference"]}')
+                checked += 1
+    return {'format': 'sandbox-paired-source-audit-1',
+            'packet_sha256': value['packet_sha256'], 'plan_sha256': value['plan']['sha256'],
+            'source_inventory': 'matched', 'selected_attempts': len(selection) * 2,
+            'unselected_attempts': len(value['unpaired_attempts']),
+            'receipt_check': 'matched' if receipt_root is not None else 'not-requested',
+            'receipts_checked': checked,
+            'publication_preflight': publication_preflight(value),
+            'qualification': 'Exact source bytes and inventory only; no authentication, independent review, usefulness or adoption established.'}
+
+
 def _require_publication(packet):
     _require(publication_preflight(packet)['measurement_publication_ready'],
              'Measurement publication preflight failed; inspect with the preflight command. Historical records are unchanged.')
@@ -426,6 +466,10 @@ def main(argv=None):
                         help='Refuse all output when any derived measurement lacks comparable explicit meanings and per-run scope')
     preflight = sub.add_parser('preflight')
     preflight.add_argument('--input', required=True, type=Path)
+    audit = sub.add_parser('audit', help='reconstruct exact evidence from the original store without executing attempts')
+    audit.add_argument('--input', required=True, type=Path)
+    audit.add_argument('--store', required=True, type=Path)
+    audit.add_argument('--receipt-root', type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == 'create':
@@ -437,6 +481,10 @@ def main(argv=None):
                 handle.write(data)
             return 0
         packet = validate_packet(json.loads(args.input.read_bytes()))
+        if args.command == 'audit':
+            report = audit_sources(packet, args.store, receipt_root=args.receipt_root)
+            sys.stdout.write(trials.canonical(report).decode())
+            return 0
         if args.command == 'preflight':
             report = publication_preflight(packet)
             sys.stdout.write(trials.canonical(report).decode())

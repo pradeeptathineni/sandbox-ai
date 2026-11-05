@@ -44,10 +44,16 @@ Resource scope is explicit per metric: `per-run`, `accounting-window` or `unknow
 python3 -m harness.paired_comparison create --store <store> --plan-sha256 <plan-sha> \
   --selection selected-pairs.json --review comparison-review.json --output comparison.json
 python3 -m harness.paired_comparison preflight --input comparison.json
+python3 -m harness.paired_comparison audit --input comparison.json --store <original-store> \
+  --receipt-root <original-receipts>
 python3 -m harness.paired_comparison render --input comparison.json --format markdown --publication
 ```
 
 Packets can be cold-validated and rendered without the trial store. The packet records a handoff for the plan's named decision owner, but no adoption choice or authority. Its digest binds the selected receipts and caller review; a cold read does not regenerate missing source evidence.
+
+Use `audit` when the original store is available. It reconstructs the packet from its exact plan, selected attempts and disjoint unselected inventory, refusing changed, missing or additional source records for that plan. With `--receipt-root`, it also rehashes original receipt files for selected and unselected attempts, refusing missing files, changed bytes or paths outside that root. Without that option, receipt checking is explicitly not requested. The audit reads only the store and supplied receipts. It does not rerun either arm or verify external inputs that are merely referenced by a receipt.
+
+The audit reports measurement publication readiness separately. A matching inventory can still fail publication. Exit 0 means source reconstruction succeeded, not that the packet is publishable or reviewed. Keep an old packet if the inventory grows, then explicitly create a new packet to include the new attempts. Sealed attempts must name the exact digest of the embedded plan, so recomputing packet hashes cannot rebind old attempts to a different question. Legitimate historical records retain their original bytes.
 
 The Markdown view leads with each selected pair's observed criterion states, then shows both recorded measurement values and why a delta is withheld. It keeps caller review, uncertainty and exact receipt hashes visible. The JSON view remains the canonical packet byte representation; the Markdown view makes no additional comparison or decision.
 

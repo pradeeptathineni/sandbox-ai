@@ -84,6 +84,12 @@ class GroundingCalibrationLifecycle(unittest.TestCase):
                                        capture_output=True, check=False, cwd=Path(__file__).parents[1], timeout=10)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual(json.loads(completed.stdout)['result']['events'], history['events'])
+
+            # A cold reopen must refuse tampering with an original review event
+            left_path.write_bytes(original_bytes.replace(b'Synthetic independent rating.',
+                                                         b'Changed independent rating.'))
+            with self.assertRaisesRegex(ValueError, 'chain is invalid'):
+                grounding_calibration.read_history(store, anchor_sha)
         finally:
             source.tearDown()
 

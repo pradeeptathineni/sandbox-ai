@@ -143,6 +143,114 @@ class MeasurementPublication(unittest.TestCase):
         }], review)
         return packet, store
 
+    def test_reencoded_attempt_cannot_be_rebound_to_a_different_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet, _ = self.packet(tmp)
+            plan = packet['plan']['record']
+            plan['decision']['question'] = 'A different, never executed question'
+            packet['plan']['sha256'] = paired_comparison._digest(plan)
+            rows = [{'pair_id': row['pair_id'], 'baseline': row['baseline'],
+                     'candidate': row['candidate']} for row in packet['selected_pairs']]
+            forged = paired_comparison._build(packet['plan']['sha256'], plan, rows,
+                                              packet['unpaired_attempts'], packet['review'])
+            with self.assertRaisesRegex(trials.TrialError, 'bound plan'):
+                paired_comparison.validate_packet(forged)
+
+    def test_source_audit_reconstructs_inventory_and_checks_original_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet, store = self.packet(tmp)
+            original = trials.canonical(packet)
+            report = paired_comparison.audit_sources(packet, store)
+            self.assertEqual(report['selected_attempts'], 2)
+            self.assertEqual(report['unselected_attempts'], 0)
+            self.assertEqual(report['receipt_check'], 'not-requested')
+            self.assertEqual(trials.canonical(packet), original)
+
+            # A newly retained failed attempt must not disappear from a cold audit
+            extra = make_attempt('b2')
+            extra['execution'] = {'status': 'failed', 'failure_layer': 'tool', 'exit_status': 1}
+            extra['receipts'] = [{'reference': 'original.txt',
+                                  'sha256': trials.sha256_bytes(b'original\n')}]
+            trials.seal_attempt(store, packet['plan']['sha256'], extra, sealed_at='t')
+            with self.assertRaisesRegex(trials.TrialError, 'source inventory'):
+                paired_comparison.audit_sources(packet, store)
+            packet = paired_comparison.create_packet(store, packet['plan']['sha256'], [{
+                'pair_id': 'pair', 'baseline_attempt_id': 'b1', 'candidate_attempt_id': 'c1',
+            }], packet['review'])
+            receipt = Path(tmp) / 'original.txt'
+            receipt.write_bytes(b'original\n')
+            report = paired_comparison.audit_sources(packet, store, receipt_root=tmp)
+            self.assertEqual(report['unselected_attempts'], 1)
+            self.assertEqual(report['receipt_check'], 'matched')
+            self.assertEqual(report['receipts_checked'], 1)
+            receipt.write_bytes(b'changed\n')
+            with self.assertRaisesRegex(trials.TrialError, 'receipt changed'):
+                paired_comparison.audit_sources(packet, store, receipt_root=tmp)
+            receipt.unlink()
+            with self.assertRaisesRegex(trials.TrialError, 'receipt missing'):
+                paired_comparison.audit_sources(packet, store, receipt_root=tmp)
+
+    def test_source_audit_refuses_tampering_and_cli_emits_no_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet, store = self.packet(tmp)
+            path = Path(tmp) / 'packet.json'
+            path.write_bytes(trials.canonical(packet))
+            command = [sys.executable, '-B', '-m', 'harness.paired_comparison', 'audit',
+                       '--input', str(path), '--store', str(store)]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['packet_sha256'], packet['packet_sha256'])
+            source = store / 'attempts' / (packet['selected_pairs'][0]['baseline']['sha256'] + '.json')
+            source.chmod(0o644)
+            source.write_bytes(b'{}\n')
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, '')
+            self.assertIn('altered', result.stderr)
+
+    # Check unselected evidence, measurement incompatibility and historical bytes together
+    def test_hidden_source_mismatch_blocks_publication_after_inventory_audit(self):
+        for field, value in [('source', 'another counter'), ('unit', 'characters'),
+                             ('denominator', 'billing window'), ('semantics', 'other meaning'),
+                             ('kind', 'estimate')]:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                packet, store = self.packet(tmp, select=False)
+                candidate = packet['selected_pairs'][0]['candidate']['record']
+                draft = {key: copy.deepcopy(candidate[key]) for key in trials.DRAFT_KEYS}
+                draft['measurements']['output_tokens'][field] = value
+                other_store = Path(tmp) / 'changed'
+                plan_sha = trials.freeze_plan(other_store, packet['plan']['record'])
+                base = packet['selected_pairs'][0]['baseline']['record']
+                trials.seal_attempt(other_store, plan_sha,
+                                    {key: base[key] for key in trials.DRAFT_KEYS}, sealed_at='t')
+                trials.seal_attempt(other_store, plan_sha, draft, sealed_at='t')
+                changed = paired_comparison.create_packet(other_store, plan_sha, [{
+                    'pair_id': 'pair', 'baseline_attempt_id': 'b1', 'candidate_attempt_id': 'c1',
+                }], packet['review'])
+                original = trials.canonical(changed)
+                self.assertEqual(paired_comparison.audit_sources(changed, other_store)
+                                 ['source_inventory'], 'matched')
+                # Cross-unit values have no derived arithmetic and may be published as incomparable
+                ready = paired_comparison.publication_preflight(changed)['measurement_publication_ready']
+                self.assertEqual(ready, field != 'source')
+                if not ready:
+                    with self.assertRaises(trials.TrialError):
+                        paired_comparison.render_packet(changed, publication=True)
+                self.assertEqual(paired_comparison.render_packet(changed), original.decode())
+
+    def test_incomplete_pair_cannot_publish_hidden_arithmetic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            packet, store = self.packet(tmp, select=False)
+            extra = make_attempt('b2')
+            extra['execution'] = {'status': 'interrupted', 'failure_layer': 'harness', 'exit_status': None}
+            trials.seal_attempt(store, packet['plan']['sha256'], extra, sealed_at='t')
+            changed = paired_comparison.create_packet(store, packet['plan']['sha256'], [{
+                'pair_id': 'pair', 'baseline_attempt_id': 'b2', 'candidate_attempt_id': 'c1',
+            }], packet['review'])
+            self.assertFalse(paired_comparison.publication_preflight(changed)['measurement_publication_ready'])
+            self.assertEqual(changed['outcome_summary'][0]['denominator'], 1)
+            self.assertEqual(paired_comparison.audit_sources(changed, store)['unselected_attempts'], 1)
+
     def test_missing_or_unknown_meanings_block_all_publication_output_without_changing_history(self):
         cases = [({'remove': ('denominator',)}, True),
                  ({'remove': ('semantics',)}, True),

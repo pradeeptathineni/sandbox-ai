@@ -332,6 +332,8 @@ def validate_sealed(record, plan):
     """Apply the sealing contract to a stored attempt, so re-encoded bytes cannot bypass it."""
     if set(record) != SEALED_KEYS or record['format'] != ATTEMPT_FORMAT:
         raise TrialError('attempt fields do not match the sealed format')
+    if record['plan_sha256'] != sha256_bytes(canonical(plan)):
+        raise TrialError('attempt does not match its bound plan')
     validate_draft({key: record[key] for key in DRAFT_KEYS}, plan)
     if record['plan_deviations'] != _plan_deviations(plan, record['identity']):
         raise TrialError('plan_deviations do not match the bound plan')
