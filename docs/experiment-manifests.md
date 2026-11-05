@@ -15,3 +15,7 @@ python3 -m harness.experiment_manifests recover --store <trial-store> --request-
 ```
 
 The CLI is a deterministic local record operation. It does not run or compare attempts and does not establish human identity, permission, utility or adoption.
+
+Concurrent writers on a local Unix filesystem serialize the lookup, input comparison and publication for each request UUID. Different requests can proceed independently. All writers sharing a store must use this implementation; older binaries do not honor the lock. The persistent files in `.manifest-locks/` identify kernel locks and must stay in place while the store is in use. Process exit releases a lock without deleting that file. Network filesystems and platforms without Unix process locks are not qualified for concurrent writes.
+
+Publication exposes a complete immutable manifest in one filesystem operation. An interrupted preparation can leave a hidden `.pending-` file, which is excluded from manifest reads. After a lost reply or interrupted process, inspect the original request and input digest before any deliberate retry. An absent result still does not establish that no late writer can arrive. Existing duplicate request bindings remain ambiguous; inspect each exact digest rather than selecting or deleting a record automatically. These guarantees cover local process interruption, not power-loss durability.

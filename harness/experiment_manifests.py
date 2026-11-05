@@ -4,10 +4,14 @@ Manifests are immutable records in the same trial store as plans and attempts. T
 reference exact plan digests and arms; they do not copy plans or create attempts.
 """
 import argparse
+from contextlib import contextmanager
 import datetime
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 from harness import trials
@@ -141,6 +145,50 @@ def _manifest_by_request(store, request_id):
     return found[0] if found else None
 
 
+@contextmanager
+def _request_lock(store, request_id):
+    """Serialize one request across local Unix processes without expiring its lock."""
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise ManifestError("Manifest writes require supported local Unix process locks.") from exc
+    folder = Path(store) / ".manifest-locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(folder / request_id, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        observed = os.fstat(descriptor)
+        if not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1:
+            raise ManifestError("Manifest request lock must be an intact regular file.")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        # Closing releases the kernel lock even after process death; never unlink its identity
+        os.close(descriptor)
+
+
+def _publish_manifest(store, record):
+    """Expose complete immutable bytes so concurrent readers never see a partial JSON file."""
+    data = canonical(record)
+    digest = trials.sha256_bytes(data)
+    folder = Path(store) / "manifests"
+    folder.mkdir(parents=True, exist_ok=True)
+    descriptor, pending = tempfile.mkstemp(prefix=".pending-", dir=folder)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), 0o444)
+        try:
+            os.link(pending, folder / f"{digest}.json")
+        except FileExistsError:
+            if (folder / f"{digest}.json").read_bytes() != data:
+                raise ManifestError("Manifest digest already exists with different bytes; preserve it.")
+    finally:
+        os.unlink(pending)
+    return digest
+
+
 def freeze_manifest(store, request_id, value, frozen_at=None):
     """Validate and write one immutable manifest; same request/input returns its prior digest."""
     if not isinstance(request_id, str) or not UUID.fullmatch(request_id):
@@ -148,6 +196,12 @@ def freeze_manifest(store, request_id, value, frozen_at=None):
     validated = _validate_input(store, value)
     normalized = _normalized_input(validated)
     input_digest = trials.sha256_bytes(canonical(normalized))
+    with _request_lock(store, request_id):
+        return _freeze_manifest(store, request_id, validated, input_digest, frozen_at)
+
+
+def _freeze_manifest(store, request_id, validated, input_digest, frozen_at):
+    """Recheck the request and publish its one binding while its native lock is held."""
     prior = _manifest_by_request(store, request_id)
     if prior:
         digest, record = prior
@@ -166,7 +220,7 @@ def freeze_manifest(store, request_id, value, frozen_at=None):
             for system in validated["systems"]
         ],
     }
-    digest = trials._write_record(store, "manifests", record)
+    digest = _publish_manifest(store, record)
     reopened = trials.load_record(store, "manifests", digest)
     if reopened != record:
         raise ManifestError("Frozen manifest could not be cold-verified after writing; retain the request identity.")
